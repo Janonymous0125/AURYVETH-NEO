@@ -1,10 +1,55 @@
 import json, tempfile
 from pathlib import Path
 import unittest
+import pytest
 import torch
 from model import IntegratedConfig, IntegratedLM
 from neural_tokenizer import LayeredTokenizer
 from scripts.train import load_rows,one_loss
+
+
+@pytest.mark.parametrize('same_file', [True, False])
+def test_cli_rejects_supervised_split_overlap_before_training(tmp_path, monkeypatch, same_file):
+    import sys
+    from scripts import train
+
+    examples = [
+        {'context': [], 'prompt': 'User: Hi\nAssistant: ', 'answer': 'Hello.'},
+        {'context': [], 'prompt': 'User: Bye\nAssistant: ', 'answer': 'Goodbye.'},
+    ]
+    source = tmp_path/'train.jsonl'
+    source.write_text(''.join(json.dumps(row)+'\n' for row in examples), encoding='utf8')
+    validation = source if same_file else tmp_path/'validation.jsonl'
+    if not same_file:
+        # Reordering and JSON formatting cannot hide a duplicated example.
+        validation.write_text(json.dumps(examples[1], separators=(',', ':'))+'\n', encoding='utf8')
+    out = tmp_path/'run'
+    monkeypatch.setattr(sys, 'argv', [
+        'train', '--train-jsonl', str(source), '--validation-jsonl', str(validation),
+        '--allow-byte-tokenizer', '--allow-small-dataset', '--backbone', 'recurrent',
+        '--width', '16', '--layers', '1', '--heads', '2', '--kv-heads', '1',
+        '--block-size', '64', '--steps', '1', '--device', 'cpu', '--out', str(out),
+    ])
+    with pytest.raises(ValueError, match='also occurs in training'):
+        train.main()
+    assert not list(out.glob('*.pt'))
+
+
+def test_supervised_overlap_check_preserves_memory_counterfactuals(tmp_path):
+    from scripts.train import validate_supervised_separation
+
+    tok = LayeredTokenizer()
+    cfg = IntegratedConfig(vocab_size=258, block_size=64, d_model=16, n_layers=1,
+                           n_heads=2, n_kv_heads=1, ffn_hidden=32, memory_tokens=40)
+    for split, fact, answer in [('train', 'Color is amber.', 'amber.'),
+                                ('validation', 'Color is cobalt.', 'cobalt.')]:
+        (tmp_path/f'{split}.jsonl').write_text(json.dumps({
+            'context': [fact], 'prompt': 'Color? ', 'answer': answer})+'\n', encoding='utf8')
+    training = load_rows(tmp_path/'train.jsonl', tok, cfg)
+    validation = load_rows(tmp_path/'validation.jsonl', tok, cfg)
+    validate_supervised_separation(training, validation)
+    validate_supervised_separation([], validation)
+    validate_supervised_separation(training, [])
 
 class TrainingSmoke(unittest.TestCase):
     def test_real_optimization_and_neural_memory_gradients(self):

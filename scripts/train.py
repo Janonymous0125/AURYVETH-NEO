@@ -67,6 +67,24 @@ def load_rows(path, tokenizer, config):
     return rows
 
 
+def validate_supervised_separation(training_rows, validation_rows):
+    """Reject the same tokenized example on both sides of evaluation."""
+    def fingerprint(row):
+        inputs, targets, contexts = row
+        # Preserve supervision positions and supporting memories. Identical
+        # questions with different memory facts remain distinct examples.
+        encoded = json.dumps([inputs, targets, contexts], separators=(',', ':'))
+        return hashlib.sha256(encoded.encode('utf8')).digest()
+
+    training = {fingerprint(row) for row in training_rows}
+    for index, row in enumerate(validation_rows, 1):
+        if fingerprint(row) in training:
+            raise ValueError(
+                f'Supervised validation example {index} also occurs in training. '
+                'Provide independent train and validation JSONL examples.'
+            )
+
+
 def from_corpus(path, tokenizer, config):
     """Legacy small-data interface retained for existing tests only."""
     ids=tokenizer.encode(Path(path).read_text(encoding='utf8'),add_eos=True)
@@ -449,6 +467,7 @@ def main():
     for row in memory_rows:
         memory_buckets.setdefault(len(row[2]),[]).append(row)
     memory_val=load_rows(args.validation_jsonl,tokenizer,model.config) if args.validation_jsonl else []
+    validate_supervised_separation(memory_rows, memory_val)
     if any(len(row[0])>args.train_seq_len for row in memory_rows+memory_val):
         raise ValueError('Memory-conditioned example exceeds --train-seq-len; raise training length or shorten examples')
     if (not args.allow_small_dataset and
